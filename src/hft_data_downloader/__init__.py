@@ -1,0 +1,53 @@
+"""Public API for daily and batch high-frequency crypto data downloads."""
+
+from .config import (
+    DATASET_METHOD_MAP,
+    DEFAULT_DATASETS,
+    ENV_API_KEY,
+    SUPPORTED_DATASETS,
+    DownloadConfig,
+    load_env_file,
+    normalize_datasets,
+    resolve_api_key,
+)
+from .downloader import (
+    BatchDownloadResult,
+    DailyHFTDownloader,
+    DatasetDownloadResult,
+    SymbolDayDownloadResult,
+    daily_parquet_path,
+    download_batch,
+    download_symbol_day,
+    fetch_symbol_day_dataframes,
+    find_bulk_files,
+    inspect_parquet_files,
+    iter_date_strings,
+    merge_hourly_parquet_files,
+    normalize_date,
+    preview_parquet_files,
+)
+
+__all__ = [
+    "BatchDownloadResult",
+    "DATASET_METHOD_MAP",
+    "DEFAULT_DATASETS",
+    "DailyHFTDownloader",
+    "DatasetDownloadResult",
+    "DownloadConfig",
+    "ENV_API_KEY",
+    "SUPPORTED_DATASETS",
+    "SymbolDayDownloadResult",
+    "daily_parquet_path",
+    "download_batch",
+    "download_symbol_day",
+    "fetch_symbol_day_dataframes",
+    "find_bulk_files",
+    "inspect_parquet_files",
+    "iter_date_strings",
+    "load_env_file",
+    "merge_hourly_parquet_files",
+    "normalize_date",
+    "normalize_datasets",
+    "preview_parquet_files",
+    "resolve_api_key",
+]

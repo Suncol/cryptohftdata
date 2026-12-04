@@ -1,0 +1,131 @@
+# HFT Data Downloader (`cryptohftdata`)
+
+基于 [`cryptohftdata`](https://pypi.org/project/cryptohftdata/) 与 `uv` 构建的加密货币高频数据日级/批量下载工具，一并下载指定标的单日或多日的 5 类核心衍生品数据：
+
+- `trades`（逐笔成交）
+- `orderbook`（L2 订单簿快照与增量更新）
+- `mark_price`（标记价格与资金费率）
+- `open_interest`（持仓量）
+- `liquidations`（强平事件）
+
+## 1. 环境初始化（uv）
+
+项目已通过 `uv` 创建虚拟环境 `.venv` 并安装 `cryptohftdata`（含 `pandas`、`pyarrow`、`zstandard` 等依赖）。在新机器或重建环境时运行：
+
+```bash
+uv sync
+```
+
+API Key 默认从环境变量 `CRYPTOHFTDATA_API_KEY` 或项目根目录的 `.env`（已加入 `.gitignore`）自动加载：
+
+```bash
+cp .env.example .env
+# 编辑 .env 填入 CRYPTOHFTDATA_API_KEY=...
+```
+
+## 2. 为什么默认采用 `mode="bulk"`？
+
+实测 `BINANCE_FUTURES` 上 `BTCUSDT` 在 `2026-11-26` 的单日数据量：
+
+| 数据集 | 磁盘占用（压缩 Parquet） | 单日行数 | 直接加载进 pandas 内存估算 |
+| --- | ---: | ---: | ---: |
+| `trades` | 36.61 MiB | 3,571,204 | ~310 MiB |
+| `orderbook` | 555.80 MiB | 151,299,786 | **~19 GiB（拼接峰值 >30 GiB，易 OOM）** |
+| `mark_price` | 2.30 MiB | 86,400 | ~10 MiB |
+| `open_interest` | 51.78 KiB | 289 | <1 MiB |
+| `liquidations` | 127.09 KiB | 927 | <1 MiB |
+
+因此下载模块默认使用 **`mode="bulk"`**：
+- 直接通过 R2 S3 并发流式落盘小时级 Parquet，**内存占用恒定极低**，不会因为 `orderbook` 导致 OOM；
+- 内置 `_chd_bulk_manifest.jsonl` 断点续传与 `.part` 原子写入；
+- 如需单日单文件，可开启 `merge_daily=True`，内部使用 `pyarrow.parquet.ParquetWriter` 逐 row-group 低内存流式合并，并对 `open_interest` 按 `timestamp` 自动去重（与 `get_open_interest()` 一致）；
+- 如确实需要调用 SDK 的 `get_trades` / `get_orderbook` / `get_mark_price` / `get_open_interest` / `get_liquidations` 直接返回或保存 DataFrame，也提供 `mode="dataframe"` 及 `fetch_symbol_day_dataframes()`。
+
+## 3. 快速运行：BTCUSDT 单日下载示例
+
+```bash
+uv run python examples/download_btcusdt.py
+```
+
+默认下载 `BINANCE_FUTURES` 上 `BTCUSDT` 在 `2026-11-26` 的全部 5 类数据到 `./data`，并打印每个数据集的文件数、总行数、磁盘大小及前 3 行安全预览（仅读取首批次，不加载全表）。
+
+## 4. 轻松扩展为批量运行脚本
+
+### 方式 A：直接修改 `examples/download_btcusdt.py` 顶部配置区
+
+```python
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+START_DATE = "2026-11-24"
+END_DATE = "2026-11-26"
+```
+
+### 方式 B：通过命令行参数直接批量调度（无需改代码）
+
+```bash
+# 多标的 + 日期区间
+uv run python examples/download_btcusdt.py \
+  --symbols BTCUSDT ETHUSDT SOLUSDT \
+  --start-date 2026-11-24 \
+  --end-date 2026-11-26 \
+  --workers 24 \
+  --summary-json data/batch_summary.json
+
+# 或使用内置 CLI 命令，从文件读取标的列表
+uv run hft-download \
+  --symbols-file symbols.txt \
+  --start-date 2026-11-20 \
+  --end-date 2026-11-26 \
+  --merge-daily
+```
+
+## 5. 作为 Python 模块调用
+
+```python
+import cryptohftdata as chd
+from hft_data_downloader import DailyHFTDownloader, download_symbol_day, download_batch
+
+# 1) 单标的、单日下载（推荐）
+result = download_symbol_day(
+    symbol="BTCUSDT",
+    day="2026-11-26",
+    exchange=chd.exchanges.BINANCE_FUTURES,
+    output_dir="data",
+)
+print(result.summary_table())
+
+# 2) 批量下载（复用同一个客户端连接池与凭证）
+with DailyHFTDownloader() as dl:
+    batch = dl.download_batch(
+        symbols=["BTCUSDT", "ETHUSDT"],
+        start_date="2026-11-24",
+        end_date="2026-11-26",
+        exchange=chd.exchanges.BINANCE_FUTURES,
+        output_dir="data",
+        merge_daily=False,  # 设为 True 可流式合并为单日单文件
+    )
+    batch.save_summary("data/summary.json")
+
+# 3) 小数据集（如不含 orderbook）直接获取内存 DataFrame（对应 get_* 接口）
+with DailyHFTDownloader() as dl:
+    dfs = dl.fetch_symbol_day_dataframes(
+        symbol="BTCUSDT",
+        day="2026-11-26",
+        datasets=("trades", "mark_price", "open_interest", "liquidations"),
+    )
+    print(len(dfs["trades"]), dfs["mark_price"].head())
+```
+
+## 6. 读取已下载的 Parquet 数据
+
+Hive 分区布局（默认）可直接由 `pyarrow.dataset` / `pandas` / `polars` / `duckdb` 读取：
+
+```python
+import pyarrow.parquet as pq
+
+# 读取某小时或全天（注意：orderbook 全天体积大，建议按小时或按列流式读取）
+table = pq.read_table(
+    "data/exchange=binance_futures/data_type=trades/date=2026-11-26",
+    columns=["event_time", "price", "quantity", "is_buyer_maker"],
+)
+df = table.to_pandas()
+```

@@ -1,0 +1,16 @@
+[project]
+name = "hft-data-downloader"
+version = "0.1.0"
+description = "High-frequency crypto market data daily and batch downloader built on cryptohftdata"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "cryptohftdata>=0.8.1",
+]
+
+[project.scripts]
+hft-download = "hft_data_downloader.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"

@@ -1,0 +1,24 @@
+# Virtual environments
+.venv/
+venv/
+
+# Secrets / local environment
+.env
+.env.local
+
+# Downloaded market data
+data/
+chd_data/
+*.parquet
+*.parquet.zst
+*.part
+_chd_bulk_manifest.jsonl
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
