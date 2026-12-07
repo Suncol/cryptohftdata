@@ -129,3 +129,53 @@ table = pq.read_table(
 )
 df = table.to_pandas()
 ```
+
+## 7. 增量盘口转全量 Top-20（100ms）盘口快照（`hft-build-book`）
+
+针对已下载的 Hive 小时级 `orderbook` 增量 Parquet，项目提供独立、可断点续传的盘口重建工具 `hft-build-book`（内置 C++17 原生加速核 + 等价纯 Python 参考核）：
+
+- 自动兼容早期 3 路采集器去重（取最早 `received_time`）、跨时期 Schema 演变（如可选 `order_count`）、`noop` 帧以及 Binance Futures `U <= last_update_id <= u` 快照精确跨立锚定；
+- 支持 `2025-07-01` 起无周期性快照的纯增量流跨小时/跨日连续递推，内置分级断档容错（短断档 `≤10s` 保留盘口并按档位新鲜度 `last_touched_u` 自动清理交叉档；长断档/缺小时清空重暖）与显式质量列 `book_status` / `seconds_since_gap`；
+- 自动前瞻读取次日 `hour=00` 开头约 200ms 的 `event_time` 跨日溢出更新，按日输出单文件 Hive 分区 Parquet（86 列、`float64` 精度、Zstd 压缩）与日终状态 Checkpoint（`.ckpt.npz`）。
+
+### 命令行用法
+
+```bash
+# 1) 预检可安全转换的完整日期（自动跳过含 .part 写入中的日期）
+uv run hft-build-book \
+  --input-dir /content/drive/MyDrive/data/cryptodata \
+  --output-dir /content/drive/MyDrive/data/cryptodata_book_top20_100ms \
+  --symbols BTCUSDT ETHUSDT \
+  --dry-run
+
+# 2) 执行批量/增量转换（默认 Top-20、100ms、C++17 加速、磁盘低于 10 GiB 自动暂停）
+uv run hft-build-book \
+  --input-dir /content/drive/MyDrive/data/cryptodata \
+  --output-dir /content/drive/MyDrive/data/cryptodata_book_top20_100ms \
+  --symbols BTCUSDT ETHUSDT \
+  --depth 20 \
+  --freq-ms 100 \
+  --verbose
+```
+
+Colab 环境可直接运行预置的增量追跑脚本：
+
+```bash
+uv run python examples/build_orderbook_colab.py --max-days 5 --verbose
+```
+
+### 下游读取与质量过滤示例
+
+`book_status` 枚举：`0 = OK_ANCHORED`、`1 = OK_CONTINUOUS`、`2 = SOFT_GAP_RECOVERING`、`3 = WARMING_UP`、`4 = STALE_NO_UPDATE`。
+
+```python
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+
+table = pq.read_table(
+    "data_book_top20_100ms/exchange=binance_futures/symbol=BTCUSDT/date=2025-07-01/book_top20_100ms.parquet"
+)
+# 仅保留高置信连续盘口行
+clean = table.filter(pc.is_in(table["book_status"], value_set=pa.array([0, 1], type=pa.int8())))
+```
