@@ -817,7 +817,7 @@ class OrderbookBuilder:
                             freq_ms=cfg.freq_ms,
                         )
                         ckpt_p = checkpoint_path(cfg.output_dir, cfg.exchange, symbol, entry.date)
-                        pf_meta = pq.ParquetFile(out_p).metadata
+                        # Avoid opening cold Parquet footers on DriveFS just to skip already-built days
                         batch_res.results.append(
                             DayAuditStats(
                                 exchange=cfg.exchange,
@@ -828,7 +828,7 @@ class OrderbookBuilder:
                                 engine_used=engine_name,
                                 status="skipped",
                                 input_hours_found=entry.input_hours,
-                                emitted_rows=pf_meta.num_rows if pf_meta else 0,
+                                emitted_rows=cfg.rows_per_day,
                                 output_path=str(out_p),
                                 output_bytes=out_p.stat().st_size,
                                 checkpoint_path=str(ckpt_p),
