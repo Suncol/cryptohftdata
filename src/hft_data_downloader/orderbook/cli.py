@@ -128,6 +128,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rows per Parquet row group (default: 86400 = 10 groups/day at 100ms).",
     )
     parser.add_argument(
+        "--prefetch-workers",
+        type=int,
+        default=1,
+        help="Concurrent hourly Parquet prefetch threads per process (default: 1; use 3-4 on high-mem multi-core VMs).",
+    )
+    parser.add_argument(
         "--min-free-gib",
         type=float,
         default=10.0,
@@ -199,6 +205,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         compression=args.compression,
         compression_level=args.compression_level,
         row_group_size=args.row_group_size,
+        prefetch_workers=args.prefetch_workers,
         min_free_gib=args.min_free_gib,
         overwrite=args.overwrite,
         allow_trailing_day=args.allow_trailing_day,

@@ -466,21 +466,21 @@ class TestCrossDaySpilloverCheckpointsAndBuilder(unittest.TestCase):
             d2_start, d2_end = utc_day_bounds_ms(d2)
             self.assertEqual(d1_end, d2_start)
 
-            # Day 1 hour=23: anchored snapshot + updates up to 23:59:59.850 (12-column schema)
-            h23_rows = _snap_rows(
+            # Day 1 hour=22 & hour=23: anchored snapshot + updates up to 23:59:59.850 (12-column schema)
+            h22_rows = _snap_rows(
                 5000,
-                d1_end - 10_000,
+                d1_end - 3_600_000 - 10_000,
                 bids=[("100000.00", "5.0"), ("99999.90", "6.0")],
                 asks=[("100000.10", "4.0"), ("100000.20", "7.0")],
             )
-            h23_rows.extend(
-                _upd_rows(
-                    5001,
-                    5010,
-                    5000,
-                    d1_end - 150,  # 23:59:59.850
-                    [("bid", "100000.00", "9.0")],
-                )
+            _write_raw_hour(in_dir, "binance_futures", "BTCUSDT", d1, 22, h22_rows, include_order_count=False)
+
+            h23_rows = _upd_rows(
+                5001,
+                5010,
+                5000,
+                d1_end - 150,  # 23:59:59.850
+                [("bid", "100000.00", "9.0")],
             )
             _write_raw_hour(in_dir, "binance_futures", "BTCUSDT", d1, 23, h23_rows, include_order_count=False)
 
@@ -527,7 +527,10 @@ class TestCrossDaySpilloverCheckpointsAndBuilder(unittest.TestCase):
             self.assertFalse(res_a.has_failures)
 
             # Run B: build Day 1 ONLY -> stop -> build Day 2 from persisted Checkpoint
-            builder_b = OrderbookBuilder(OrderbookBuildConfig(output_dir=out_resumed, **common_kwargs))
+            # Also exercise prefetch_workers=3 to verify bit-for-bit parity with sequential reads!
+            builder_b = OrderbookBuilder(
+                OrderbookBuildConfig(output_dir=out_resumed, prefetch_workers=3, **common_kwargs)
+            )
             res_b1 = builder_b.build_batch(["BTCUSDT"], max_days_per_symbol=1)
             self.assertEqual(res_b1.built_days, 1)
             self.assertTrue(checkpoint_path(out_resumed, "binance_futures", "BTCUSDT", d1).is_file())

@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Sequence
@@ -31,7 +33,7 @@ from .config import (
 )
 from .engine_cpp import OrderbookEngine, create_engine
 from .engine_py import GridBatchResult
-from .reader import read_hourly_orderbook_chunk, read_spillover_chunk
+from .reader import RawOrderbookChunk, read_hourly_orderbook_chunk, read_spillover_chunk
 from .state import (
     DayAuditStats,
     EngineChunkMetrics,
@@ -572,32 +574,64 @@ class OrderbookBuilder:
         used_spillover = False
 
         try:
-            for hour in range(24):
-                h_path = hour_map.get(hour)
-                if h_path is None:
-                    continue
-                chunk = read_hourly_orderbook_chunk(h_path, price_scale=cfg.price_scale)
-                res = engine.process_chunk(
-                    chunk,
-                    next_grid_ms=next_grid_ms,
-                    grid_end_ms=day_end_ms,
-                    event_cutoff_ms=day_end_ms,
-                )
-                next_grid_ms = res.next_grid_ms
-                day_metrics.merge_inplace(res.metrics)
-                writer.append_batch(res)
+            ordered_hours = [(h, hour_map[h]) for h in range(24) if h in hour_map]
+            spill_future: Optional[Future[RawOrderbookChunk]] = None
 
-            # Lookahead into (D+1)/hour=00 for final ~200ms of day D event_time spillover
-            if next_h00 is not None and next_h00.is_file():
-                spill_chunk = read_spillover_chunk(
-                    next_h00,
-                    day_end_ms,
-                    price_scale=cfg.price_scale,
-                )
-                used_spillover = True
-                if spill_chunk.num_rows > 0:
+            if cfg.prefetch_workers > 1 and len(ordered_hours) > 1:
+                with ThreadPoolExecutor(max_workers=cfg.prefetch_workers) as pool:
+                    pending: deque[Future[RawOrderbookChunk]] = deque()
+                    submit_idx = 0
+                    while submit_idx < len(ordered_hours) and len(pending) < cfg.prefetch_workers:
+                        _, hp = ordered_hours[submit_idx]
+                        pending.append(
+                            pool.submit(read_hourly_orderbook_chunk, hp, price_scale=cfg.price_scale)
+                        )
+                        submit_idx += 1
+
+                    while pending:
+                        chunk = pending.popleft().result()
+                        if submit_idx < len(ordered_hours):
+                            _, hp = ordered_hours[submit_idx]
+                            pending.append(
+                                pool.submit(read_hourly_orderbook_chunk, hp, price_scale=cfg.price_scale)
+                            )
+                            submit_idx += 1
+                        elif spill_future is None and next_h00 is not None and next_h00.is_file():
+                            spill_future = pool.submit(
+                                read_spillover_chunk,
+                                next_h00,
+                                day_end_ms,
+                                price_scale=cfg.price_scale,
+                            )
+
+                        res = engine.process_chunk(
+                            chunk,
+                            next_grid_ms=next_grid_ms,
+                            grid_end_ms=day_end_ms,
+                            event_cutoff_ms=day_end_ms,
+                        )
+                        next_grid_ms = res.next_grid_ms
+                        day_metrics.merge_inplace(res.metrics)
+                        writer.append_batch(res)
+
+                    if spill_future is not None:
+                        spill_chunk = spill_future.result()
+                        used_spillover = True
+                        if spill_chunk.num_rows > 0:
+                            res = engine.process_chunk(
+                                spill_chunk,
+                                next_grid_ms=next_grid_ms,
+                                grid_end_ms=day_end_ms,
+                                event_cutoff_ms=day_end_ms,
+                            )
+                            next_grid_ms = res.next_grid_ms
+                            day_metrics.merge_inplace(res.metrics)
+                            writer.append_batch(res)
+            else:
+                for _, h_path in ordered_hours:
+                    chunk = read_hourly_orderbook_chunk(h_path, price_scale=cfg.price_scale)
                     res = engine.process_chunk(
-                        spill_chunk,
+                        chunk,
                         next_grid_ms=next_grid_ms,
                         grid_end_ms=day_end_ms,
                         event_cutoff_ms=day_end_ms,
@@ -605,6 +639,25 @@ class OrderbookBuilder:
                     next_grid_ms = res.next_grid_ms
                     day_metrics.merge_inplace(res.metrics)
                     writer.append_batch(res)
+
+                # Lookahead into (D+1)/hour=00 for final ~200ms of day D event_time spillover
+                if next_h00 is not None and next_h00.is_file():
+                    spill_chunk = read_spillover_chunk(
+                        next_h00,
+                        day_end_ms,
+                        price_scale=cfg.price_scale,
+                    )
+                    used_spillover = True
+                    if spill_chunk.num_rows > 0:
+                        res = engine.process_chunk(
+                            spill_chunk,
+                            next_grid_ms=next_grid_ms,
+                            grid_end_ms=day_end_ms,
+                            event_cutoff_ms=day_end_ms,
+                        )
+                        next_grid_ms = res.next_grid_ms
+                        day_metrics.merge_inplace(res.metrics)
+                        writer.append_batch(res)
 
             # Flush remaining grid points up to day_end_ms (exclusive)
             tail_res = engine.flush_grid_until(
@@ -899,6 +952,7 @@ def build_orderbook_batch(
     compression: str = "zstd",
     compression_level: int = 3,
     row_group_size: int = 86_400,
+    prefetch_workers: int = 1,
     min_free_gib: float = 10.0,
     overwrite: bool = False,
     allow_trailing_day: bool = False,
@@ -922,6 +976,7 @@ def build_orderbook_batch(
         compression=compression,
         compression_level=compression_level,
         row_group_size=row_group_size,
+        prefetch_workers=prefetch_workers,
         min_free_gib=min_free_gib,
         overwrite=overwrite,
         allow_trailing_day=allow_trailing_day,

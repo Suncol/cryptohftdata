@@ -66,6 +66,7 @@ class OrderbookBuildConfig:
     compression: str = "zstd"
     compression_level: int = 3
     row_group_size: int = 86_400
+    prefetch_workers: int = 1
     min_free_gib: float = 10.0
     overwrite: bool = False
     allow_trailing_day: bool = False
@@ -95,6 +96,8 @@ class OrderbookBuildConfig:
             raise ValueError(f"Unsupported engine {self.engine!r}")
         if self.reanchor_mode not in ("always", "on_gap", "never"):
             raise ValueError(f"Unsupported reanchor_mode {self.reanchor_mode!r}")
+        if self.prefetch_workers < 1:
+            raise ValueError(f"prefetch_workers must be >= 1, got {self.prefetch_workers}")
 
     @property
     def rows_per_day(self) -> int:
