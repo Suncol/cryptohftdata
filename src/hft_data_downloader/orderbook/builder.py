@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -9,13 +10,12 @@ import shutil
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional, Sequence
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from ..downloader import DateLike, normalize_date
@@ -34,10 +34,11 @@ from .config import (
 from .engine_cpp import OrderbookEngine, create_engine
 from .engine_py import GridBatchResult
 from .reader import RawOrderbookChunk, read_hourly_orderbook_chunk, read_spillover_chunk
+from .resume import completed_day, replay_config
 from .state import (
     DayAuditStats,
     EngineChunkMetrics,
-    load_checkpoint,
+    decode_checkpoint,
     save_audit_json,
     save_checkpoint,
 )
@@ -198,10 +199,12 @@ class DayPlanEntry:
 
     symbol: str
     date: str
-    action: str  # "build", "skip_existing", "defer_inflight", "defer_no_next_day", "empty"
+    action: str  # build, skip_existing, defer_inflight, defer_no_next_day, empty, invalid_output
     input_hours: int
     has_next_day_h00: bool
     has_prev_checkpoint: bool
+    existing: Optional[DayAuditStats] = field(default=None, repr=False, compare=False)
+    error: Optional[str] = None
 
 
 @dataclass
@@ -232,6 +235,22 @@ class BatchBuildResult:
     @property
     def has_failures(self) -> bool:
         return self.failed_days > 0
+
+    def _record_failure(self, entry: DayPlanEntry, reason: str) -> None:
+        logger.error("%s %s: %s", entry.symbol, entry.date, reason)
+        self.results.append(
+            DayAuditStats(
+                exchange=self.exchange,
+                symbol=entry.symbol,
+                date=entry.date,
+                depth=self.depth,
+                freq_ms=self.freq_ms,
+                engine_used=self.engine_used,
+                status="failed",
+                input_hours_found=entry.input_hours,
+                error=reason,
+            )
+        )
 
     def summary_table(self) -> str:
         header = (
@@ -390,36 +409,46 @@ class OrderbookBuilder:
         date_str: str,
         *,
         blocked_tail: bool,
+        previous: Optional[DayAuditStats] = None,
     ) -> tuple[DayPlanEntry, dict[int, Path], Optional[Path], bool]:
         """Inspect readiness for a single day, avoiding input scans for already-built days."""
-        out_file = daily_book_path(
-            self.config.output_dir,
-            self.config.exchange,
-            symbol,
-            date_str,
-            depth=self.config.depth,
-            freq_ms=self.config.freq_ms,
-        )
-        ckpt_file = checkpoint_path(self.config.output_dir, self.config.exchange, symbol, date_str)
+        invalid_reason = None
+        if not self.config.overwrite and not blocked_tail:
+            try:
+                completed = completed_day(self.config, symbol, date_str, previous=previous)
+            except ValueError as exc:
+                invalid_reason = str(exc)
+                logger.warning("Rechecking inputs for %s %s: %s", symbol, date_str, exc)
+            except OSError as exc:
+                # A transient storage error is not evidence that rebuilding is safe.
+                return (
+                    DayPlanEntry(
+                        symbol=symbol, date=date_str, action="invalid_output", input_hours=0,
+                        has_next_day_h00=False, has_prev_checkpoint=False, error=str(exc),
+                    ),
+                    {}, None, True,
+                )
+            else:
+                if completed is not None:
+                    audit, _ = completed
+                    return (
+                        DayPlanEntry(
+                            symbol=symbol,
+                            date=date_str,
+                            action="skip_existing",
+                            input_hours=audit.input_hours_found,
+                            has_next_day_h00=audit.used_next_day_spillover,
+                            has_prev_checkpoint=audit.used_prev_checkpoint,
+                            existing=audit,
+                        ),
+                        {},
+                        None,
+                        False,
+                    )
+
         prev_ckpt = checkpoint_path(
             self.config.output_dir, self.config.exchange, symbol, previous_date_str(date_str)
         )
-
-        # Fast path: skip already-built days with zero raw-input directory scans (huge DriveFS speedup)
-        if out_file.is_file() and ckpt_file.is_file() and not self.config.overwrite:
-            return (
-                DayPlanEntry(
-                    symbol=symbol,
-                    date=date_str,
-                    action="skip_existing",
-                    input_hours=0,
-                    has_next_day_h00=False,
-                    has_prev_checkpoint=prev_ckpt.is_file(),
-                ),
-                {},
-                None,
-                blocked_tail,
-            )
 
         if blocked_tail:
             return (
@@ -443,21 +472,6 @@ class OrderbookBuilder:
             self.config.input_dir, self.config.exchange, symbol, date_str
         )
 
-        if not hour_map:
-            return (
-                DayPlanEntry(
-                    symbol=symbol,
-                    date=date_str,
-                    action="empty",
-                    input_hours=0,
-                    has_next_day_h00=next_h00 is not None,
-                    has_prev_checkpoint=prev_ckpt.is_file(),
-                ),
-                hour_map,
-                next_h00,
-                blocked_tail,
-            )
-
         if has_parts or next_parts:
             return (
                 DayPlanEntry(
@@ -471,6 +485,22 @@ class OrderbookBuilder:
                 hour_map,
                 next_h00,
                 True,
+            )
+
+        if not hour_map:
+            return (
+                DayPlanEntry(
+                    symbol=symbol,
+                    date=date_str,
+                    action="invalid_output" if invalid_reason else "empty",
+                    input_hours=0,
+                    has_next_day_h00=next_h00 is not None,
+                    has_prev_checkpoint=prev_ckpt.is_file(),
+                    error=f"{invalid_reason}, no raw hours to rebuild" if invalid_reason else None,
+                ),
+                hour_map,
+                next_h00,
+                bool(invalid_reason),
             )
 
         if next_h00 is None and not self.config.allow_trailing_day:
@@ -518,7 +548,7 @@ class OrderbookBuilder:
         blocked_tail = False
         for d in candidate_dates:
             entry, _, _, blocked_tail = self._inspect_one_day(
-                symbol, d, blocked_tail=blocked_tail
+                symbol, d, blocked_tail=blocked_tail, previous=plan[-1].existing if plan else None
             )
             plan.append(entry)
         return plan
@@ -529,13 +559,14 @@ class OrderbookBuilder:
         symbol: str,
         date_str: str,
         *,
-        used_prev_checkpoint: bool,
+        prev_checkpoint_sha256: Optional[str],
         hour_map: Optional[dict[int, Path]] = None,
         next_h00: Optional[Path] = None,
         next_h00_checked: bool = False,
     ) -> DayAuditStats:
         t0 = time.monotonic()
         cfg = self.config
+        used_prev_checkpoint = prev_checkpoint_sha256 is not None
         day_start_ms, day_end_ms = utc_day_bounds_ms(date_str)
         if hour_map is None:
             hour_map, _ = find_hourly_orderbook_files(
@@ -681,18 +712,32 @@ class OrderbookBuilder:
                     f"Crossed orderbook detected in output for {symbol} {date_str}: "
                     f"{writer.crossed_output_rows} rows"
                 )
-            pf_meta = pq.ParquetFile(staging_tmp).metadata
+            with pq.ParquetFile(staging_tmp) as staged:
+                pf_meta = staged.metadata
             if pf_meta is None or pf_meta.num_rows != expected_rows:
                 raise RuntimeError(
                     f"Staged Parquet footer check failed for {symbol} {date_str}"
                 )
 
+            # Invalidate the old commit marker before replacing either member of the pair.
+            # An interrupted overwrite must never leave a reusable mixed generation.
+            staged_bytes = staging_tmp.stat().st_size
+            audit_file.unlink(missing_ok=True)
             _atomic_deliver_file(staging_tmp, out_path)
-            out_bytes = out_path.stat().st_size
+            delivered = out_path.stat()
+            if delivered.st_size != staged_bytes:
+                raise RuntimeError(f"Incomplete Parquet delivery for {symbol} {date_str}")
 
             # Persist exact end-of-day checkpoint after Parquet succeeds
             ckpt = engine.export_checkpoint(cfg.exchange, symbol, date_str)
             save_checkpoint(ckpt, ckpt_file)
+            payload = ckpt_file.read_bytes()
+            persisted = decode_checkpoint(payload, ckpt_file)
+            if any(
+                not np.array_equal(value, getattr(persisted, key))
+                for key, value in vars(ckpt).items()
+            ):
+                raise RuntimeError(f"Checkpoint readback mismatch for {symbol} {date_str}")
 
             status_counts_named = {
                 BookStatus(k).name: v for k, v in sorted(writer.status_counts.items())
@@ -725,8 +770,12 @@ class OrderbookBuilder:
                 end_asks_depth=ckpt.num_asks,
                 end_book_status=int(ckpt.base_status),
                 output_path=str(out_path),
-                output_bytes=out_bytes,
+                output_bytes=delivered.st_size,
+                output_mtime_ns=delivered.st_mtime_ns,
                 checkpoint_path=str(ckpt_file),
+                checkpoint_sha256=hashlib.sha256(payload).hexdigest(),
+                prev_checkpoint_sha256=prev_checkpoint_sha256,
+                replay_config=replay_config(cfg),
                 elapsed_seconds=round(time.monotonic() - t0, 3),
             )
             save_audit_json(stats, audit_file)
@@ -791,7 +840,7 @@ class OrderbookBuilder:
             built_count = 0
             blocked_tail = False
             engine: Optional[OrderbookEngine] = None
-            engine_last_date: Optional[str] = None
+            previous: Optional[DayAuditStats] = None
 
             try:
                 for d in candidate_dates:
@@ -799,8 +848,11 @@ class OrderbookBuilder:
                         break
 
                     entry, hour_map, next_h00, blocked_tail = self._inspect_one_day(
-                        symbol, d, blocked_tail=blocked_tail
+                        symbol, d, blocked_tail=blocked_tail, previous=previous
                     )
+                    if entry.error is not None:
+                        batch_res._record_failure(entry, entry.error)
+                        break
                     if entry.action in ("defer_inflight", "defer_no_next_day", "empty"):
                         batch_res.deferred.append(entry)
                         if blocked_tail:
@@ -808,37 +860,13 @@ class OrderbookBuilder:
                         continue
 
                     if entry.action == "skip_existing":
-                        out_p = daily_book_path(
-                            cfg.output_dir,
-                            cfg.exchange,
-                            symbol,
-                            entry.date,
-                            depth=cfg.depth,
-                            freq_ms=cfg.freq_ms,
-                        )
-                        ckpt_p = checkpoint_path(cfg.output_dir, cfg.exchange, symbol, entry.date)
-                        # Avoid opening cold Parquet footers on DriveFS just to skip already-built days
-                        batch_res.results.append(
-                            DayAuditStats(
-                                exchange=cfg.exchange,
-                                symbol=symbol,
-                                date=entry.date,
-                                depth=cfg.depth,
-                                freq_ms=cfg.freq_ms,
-                                engine_used=engine_name,
-                                status="skipped",
-                                input_hours_found=entry.input_hours,
-                                emitted_rows=cfg.rows_per_day,
-                                output_path=str(out_p),
-                                output_bytes=out_p.stat().st_size,
-                                checkpoint_path=str(ckpt_p),
-                            )
-                        )
+                        assert entry.existing is not None
+                        previous = entry.existing
+                        batch_res.results.append(replace(previous, status="skipped", elapsed_seconds=0.0))
                         # Drop in-memory engine so subsequent build reloads exact disk checkpoint
                         if engine is not None:
                             engine.close()
                             engine = None
-                            engine_last_date = None
                         continue
 
                     # Disk space safety check before starting day (critical for Colab DriveFS)
@@ -859,48 +887,51 @@ class OrderbookBuilder:
                             break
 
                     prev_d = previous_date_str(entry.date)
-                    used_prev_ckpt = False
-                    if engine is None or engine_last_date != prev_d:
+                    if engine is None or previous is None or previous.date != prev_d:
                         if engine is not None:
                             engine.close()
                         engine = create_engine(cfg)
-                        prev_ckpt_path = checkpoint_path(cfg.output_dir, cfg.exchange, symbol, prev_d)
-                        if prev_ckpt_path.is_file():
-                            ckpt = load_checkpoint(prev_ckpt_path)
+                        try:
+                            prior = completed_day(cfg, symbol, prev_d, restore=True)
+                        except (ValueError, OSError) as exc:
+                            error = f"Cannot resume {symbol} from {prev_d}: {exc}. Rebuild {prev_d} first."
+                            batch_res._record_failure(entry, error)
+                            break
+                        previous = None
+                        if prior is not None:
+                            previous, ckpt = prior
+                            assert ckpt is not None
                             engine.load_checkpoint(ckpt)
-                            used_prev_ckpt = True
                             logger.info(
                                 "Loaded checkpoint %s for %s %s (bids=%d, asks=%d, status=%s)",
-                                prev_ckpt_path.name,
+                                previous.checkpoint_path,
                                 symbol,
                                 entry.date,
                                 ckpt.num_bids,
                                 ckpt.num_asks,
                                 BookStatus(ckpt.base_status).name,
                             )
-                    else:
-                        used_prev_ckpt = True
 
                     logger.info(
                         "Building %s %s (%d input hrs, prev_ckpt=%s, engine=%s)...",
                         symbol,
                         entry.date,
                         entry.input_hours,
-                        used_prev_ckpt,
+                        previous is not None,
                         engine.engine_name,
                     )
                     day_stats = self._build_one_day(
                         engine,
                         symbol,
                         entry.date,
-                        used_prev_checkpoint=used_prev_ckpt,
+                        prev_checkpoint_sha256=previous.checkpoint_sha256 if previous else None,
                         hour_map=hour_map,
                         next_h00=next_h00,
                         next_h00_checked=True,
                     )
                     batch_res.results.append(day_stats)
                     if day_stats.status == "ok":
-                        engine_last_date = entry.date
+                        previous = day_stats
                         built_count += 1
                         logger.info(
                             "Done %s %s -> %s (%d rows, %.2fs, snaps=%d, sgap=%d, hrst=%d, xprn=%d)",
@@ -918,7 +949,6 @@ class OrderbookBuilder:
                         # Reset in-memory engine after failure so state never leaks
                         engine.close()
                         engine = None
-                        engine_last_date = None
                         break
             finally:
                 if engine is not None:

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import zipfile
+import zlib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -93,34 +96,67 @@ def save_checkpoint(checkpoint: BookCheckpoint, path: Path | str) -> Path:
 def load_checkpoint(path: Path | str) -> BookCheckpoint:
     """Load a previously persisted ``BookCheckpoint`` from ``.ckpt.npz``."""
     src = Path(path)
-    with np.load(src, allow_pickle=False) as data:
-        meta = json.loads(bytes(data["meta_json"]).decode("utf-8"))
-        version = int(meta.get("version", 1))
-        if version != CHECKPOINT_FORMAT_VERSION:
-            raise ValueError(
-                f"Unsupported checkpoint version {version} in {src} "
-                f"(expected {CHECKPOINT_FORMAT_VERSION})"
-            )
-        return BookCheckpoint(
-            version=version,
-            exchange=str(meta["exchange"]),
-            symbol=str(meta["symbol"]),
-            date=str(meta["date"]),
-            price_scale=int(meta["price_scale"]),
-            has_state=bool(meta["has_state"]),
-            last_applied_u=int(meta["last_applied_u"]),
-            last_event_time=int(meta["last_event_time"]),
-            last_received_time=int(meta["last_received_time"]),
-            base_status=int(meta["base_status"]),
-            last_gap_ts_ms=int(meta["last_gap_ts_ms"]),
-            recovery_start_ts_ms=int(meta["recovery_start_ts_ms"]),
-            bids_ticks=np.ascontiguousarray(data["bids_ticks"], dtype=np.int64),
-            bids_qty=np.ascontiguousarray(data["bids_qty"], dtype=np.float64),
-            bids_last_u=np.ascontiguousarray(data["bids_last_u"], dtype=np.int64),
-            asks_ticks=np.ascontiguousarray(data["asks_ticks"], dtype=np.int64),
-            asks_qty=np.ascontiguousarray(data["asks_qty"], dtype=np.float64),
-            asks_last_u=np.ascontiguousarray(data["asks_last_u"], dtype=np.int64),
+    return decode_checkpoint(src.read_bytes(), src)
+
+
+def decode_checkpoint(payload: bytes, src: Path) -> BookCheckpoint:
+    """Validate the exact bytes checked by resume before passing arrays to either engine."""
+    try:
+        with np.load(io.BytesIO(payload), allow_pickle=False) as data:
+            checkpoint = _unpack_checkpoint(data, src)
+    except (
+        KeyError,
+        AttributeError,
+        TypeError,
+        ValueError,
+        OSError,
+        EOFError,
+        OverflowError,
+        zipfile.BadZipFile,
+        zlib.error,
+    ) as exc:
+        raise ValueError(f"Invalid checkpoint {src}: {exc}") from exc
+    return checkpoint
+
+
+def _unpack_checkpoint(data: np.lib.npyio.NpzFile, src: Path) -> BookCheckpoint:
+    # Native replay takes one count per side, shared by three raw pointers.
+    levels = {}
+    for side in ("bids", "asks"):
+        for field_name, dtype in (("ticks", np.int64), ("qty", np.float64), ("last_u", np.int64)):
+            key = f"{side}_{field_name}"
+            values = data[key]
+            if values.ndim != 1 or values.dtype != dtype:
+                raise ValueError(f"Invalid {key} shape or dtype")
+            levels[key] = np.ascontiguousarray(values)
+        ticks, qty, last_u = (levels[f"{side}_{k}"] for k in ("ticks", "qty", "last_u"))
+        if not (len(ticks) == len(qty) == len(last_u)):
+            raise ValueError(f"Inconsistent {side} array lengths")
+        if not np.isfinite(qty).all() or np.any(qty <= 0):
+            raise ValueError(f"Invalid {side} quantities")
+
+    meta = json.loads(bytes(data["meta_json"]).decode("utf-8"))
+    version = meta["version"]
+    if version != CHECKPOINT_FORMAT_VERSION:
+        raise ValueError(
+            f"Unsupported checkpoint version {version} in {src} "
+            f"(expected {CHECKPOINT_FORMAT_VERSION})"
         )
+    if not isinstance(meta["has_state"], bool):
+        raise ValueError("Invalid has_state")
+    for key in (
+        "price_scale",
+        "base_status",
+        "last_applied_u",
+        "last_event_time",
+        "last_received_time",
+        "last_gap_ts_ms",
+        "recovery_start_ts_ms",
+    ):
+        if type(meta[key]) is not int or not INT64_NULL <= meta[key] < 2**63:
+            raise ValueError(f"Invalid {key}")
+    BookStatus(meta["base_status"])
+    return BookCheckpoint(**meta, **levels)
 
 
 @dataclass
@@ -186,6 +222,10 @@ class DayAuditStats:
     checkpoint_path: Optional[str] = None
     elapsed_seconds: float = 0.0
     error: Optional[str] = None
+    output_mtime_ns: Optional[int] = None
+    checkpoint_sha256: Optional[str] = None
+    prev_checkpoint_sha256: Optional[str] = None
+    replay_config: Optional[dict[str, int | str]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

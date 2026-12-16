@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from hft_data_downloader.orderbook import (
-    INT64_NULL,
     BookStatus,
     CppOrderbookEngine,
     OrderbookBuildConfig,
@@ -23,10 +25,10 @@ from hft_data_downloader.orderbook import (
     checkpoint_path,
     daily_book_path,
     load_checkpoint,
-    read_hourly_orderbook_chunk,
     save_checkpoint,
     utc_day_bounds_ms,
 )
+from hft_data_downloader.orderbook import builder as builder_module
 from hft_data_downloader.orderbook.cli import main as build_book_cli_main
 from hft_data_downloader.orderbook.reader import table_to_raw_chunk
 
@@ -647,6 +649,239 @@ class TestCrossDaySpilloverCheckpointsAndBuilder(unittest.TestCase):
             self.assertEqual(loaded.base_status, int(BookStatus.OK_ANCHORED))
             np.testing.assert_array_equal(loaded.bids_ticks, ckpt.bids_ticks)
             np.testing.assert_array_equal(loaded.asks_qty, ckpt.asks_qty)
+
+
+class TestResumeIntegrity(unittest.TestCase):
+    symbol = "BTCUSDT"
+    day = "2025-07-01"
+    following = "2025-07-02"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.cfg = OrderbookBuildConfig(
+            input_dir=root / "raw", output_dir=root / "out", staging_dir=root / "stage",
+            engine="python", depth=1, freq_ms=3_600_000, min_free_gib=0, allow_trailing_day=True,
+        )
+        self.builder = OrderbookBuilder(self.cfg)
+        self.paths = (self.cfg.output_dir, self.cfg.exchange, self.symbol, self.day)
+        self.book = daily_book_path(*self.paths, depth=1, freq_ms=self.cfg.freq_ms)
+        self.audit = audit_path(*self.paths)
+        self.ckpt = checkpoint_path(*self.paths)
+        self.write_snapshot("1.0")
+        t, _ = utc_day_bounds_ms(self.following)
+        _write_raw_hour(
+            self.cfg.input_dir, self.cfg.exchange, self.symbol, self.following, 0,
+            _upd_rows(11, 12, 10, t + 50, [("ask", "101", "2")]),
+        )
+        self.assertEqual(self.build().built_days, 1)
+
+    def write_snapshot(self, qty: str) -> None:
+        t, _ = utc_day_bounds_ms(self.day)
+        _write_raw_hour(
+            self.cfg.input_dir, self.cfg.exchange, self.symbol, self.day, 0,
+            _snap_rows(10, t + 50, [("100", qty)], [("101", "1")]),
+        )
+
+    def build(self, day=None, **overrides):
+        builder = OrderbookBuilder(replace(self.cfg, **overrides))
+        return builder.build_batch([self.symbol], dates=[day or self.day])
+
+    def action(self) -> str:
+        return self.builder.plan_symbol_dates(self.symbol, dates=[self.day])[0].action
+
+    def test_skip_never_opens_parquet_or_scans_raw_hours(self) -> None:
+        original = self.audit.read_bytes()
+        with (
+            patch.object(pq, "ParquetFile", side_effect=AssertionError),
+            patch.object(pq, "read_metadata", side_effect=AssertionError),
+            patch.object(pq, "read_table", side_effect=AssertionError),
+            patch.object(builder_module, "find_hourly_orderbook_files", side_effect=AssertionError),
+            patch.object(builder_module, "find_next_day_h00", side_effect=AssertionError),
+        ):
+            self.assertEqual(self.action(), "skip_existing")
+            result = self.build().results[0]
+        self.assertEqual(result.status, "skipped")
+        self.assertEqual(result.emitted_rows, 24)
+        self.assertEqual(result.output_bytes, self.book.stat().st_size)
+        self.assertEqual(result.input_hours_found, 1)
+        self.assertEqual(self.audit.read_bytes(), original)
+
+    def test_partial_files_and_bad_audit_require_rebuild(self) -> None:
+        for path in (self.book, self.ckpt, self.audit):
+            for damage in ("missing", "empty", "truncated"):
+                with self.subTest(file=path.name, damage=damage):
+                    if damage == "missing":
+                        path.unlink()
+                    else:
+                        path.write_bytes(path.read_bytes()[:0 if damage == "empty" else 15])
+                    self.assertEqual(self.action(), "build")
+                    self.assertEqual(self.build().built_days, 1)
+                    self.assertEqual(self.action(), "skip_existing")
+
+    def test_audit_identity_and_counts_must_match(self) -> None:
+        good = json.loads(self.audit.read_text())
+        for key, bad in (
+            ("status", "failed"), ("symbol", "ETHUSDT"), ("exchange", "other"),
+            ("date", self.following), ("depth", 2), ("freq_ms", 100),
+            ("emitted_rows", 23), ("output_bytes", 42), ("crossed_output_rows", 1),
+            ("input_hours_found", "1"), ("snapshots_applied", None),
+            ("used_prev_checkpoint", 0), ("status_counts", {"OK_ANCHORED": 2}),
+            ("checkpoint_sha256", "0" * 64),
+        ):
+            with self.subTest(key=key):
+                self.audit.write_text(json.dumps({**good, key: bad}))
+                self.assertEqual(self.action(), "build")
+        for malformed in ("{", "null", "[]", "{}"):
+            self.audit.write_text(malformed)
+            self.assertEqual(self.action(), "build")
+
+    def make_legacy(self, path: Path) -> None:
+        audit = json.loads(path.read_text())
+        for key in ("checkpoint_sha256", "prev_checkpoint_sha256", "replay_config", "output_mtime_ns"):
+            audit.pop(key, None)
+        path.write_text(json.dumps(audit))
+
+    def test_legacy_audit_requires_a_valid_matching_checkpoint(self) -> None:
+        self.make_legacy(self.audit)
+        with patch.object(pq, "ParquetFile", side_effect=AssertionError):
+            self.assertEqual(self.build().skipped_days, 1)
+        original = load_checkpoint(self.ckpt)
+        for bad in (
+            replace(original, symbol="ETHUSDT"), replace(original, date=self.following),
+            replace(original, exchange="other"), replace(original, price_scale=1),
+            replace(original, base_status=99), replace(original, version=77),
+            replace(original, bids_qty=np.empty(0)), replace(original, asks_qty=np.array([np.nan])),
+            replace(original, asks_ticks=original.asks_ticks.reshape(-1, 1)),
+        ):
+            save_checkpoint(bad, self.ckpt)
+            self.assertEqual(self.action(), "build")
+
+    def test_failed_overwrite_cannot_reuse_old_success_audit(self) -> None:
+        for step in ("save_checkpoint", "save_audit_json"):
+            with self.subTest(step=step), patch.object(builder_module, step, side_effect=OSError("full")):
+                with self.assertLogs(builder_module.logger, level="ERROR"):
+                    self.assertEqual(self.build(overwrite=True).failed_days, 1)
+                self.assertFalse(self.audit.exists())
+                self.assertEqual(self.action(), "build")
+            self.assertEqual(self.build().built_days, 1)
+
+    def test_previous_checkpoint_corruption_is_an_isolated_failure(self) -> None:
+        payload = bytearray(self.ckpt.read_bytes())
+        payload[len(payload) // 2] ^= 1
+        self.ckpt.write_bytes(payload)
+        self.assertEqual(self.action(), "build")
+        result = self.build(self.following)
+        self.assertEqual(result.failed_days, 1)
+        self.assertIn(self.day, result.results[0].error)
+        self.assertEqual(self.builder.build_batch([self.symbol]).built_days, 2)
+        self.assertEqual(self.builder.build_batch([self.symbol]).skipped_days, 2)
+
+    def test_updated_parent_invalidates_dependent_day_across_runs(self) -> None:
+        self.assertEqual(self.build(self.following).built_days, 1)
+        self.write_snapshot("7.0")
+        self.assertEqual(self.build(overwrite=True).built_days, 1)
+        self.assertEqual(self.build(self.following).built_days, 1)
+        path = daily_book_path(*self.paths[:3], self.following, depth=1, freq_ms=self.cfg.freq_ms)
+        self.assertEqual(pq.read_table(path)["bid_qty_0"][0].as_py(), 7.0)
+        self.assertEqual(self.builder.build_batch([self.symbol]).skipped_days, 2)
+
+    def test_replay_settings_and_trailing_day_are_checked(self) -> None:
+        self.assertEqual(self.build(prefetch_workers=2).skipped_days, 1)
+        self.assertEqual(self.build(stale_ms=42).built_days, 1)
+        self.assertEqual(self.build(stale_ms=42).skipped_days, 1)
+        self.assertEqual(self.build(self.following, stale_ms=42).built_days, 1)
+        result = self.build(self.following, stale_ms=42, allow_trailing_day=False)
+        self.assertEqual(result.deferred[0].action, "defer_no_next_day")
+
+    def test_trailing_day_is_revisited_when_lookahead_arrives(self) -> None:
+        self.assertEqual(self.build(self.following).built_days, 1)
+        self.assertEqual(self.build(self.following).skipped_days, 1)
+        day3 = "2025-07-03"
+        t, _ = utc_day_bounds_ms(day3)
+        _write_raw_hour(
+            self.cfg.input_dir, self.cfg.exchange, self.symbol, day3, 0,
+            _upd_rows(13, 14, 12, t - 50, [("bid", "100", "3")]),
+        )
+        self.assertEqual(self.build(day3).failed_days, 1)
+        result = self.builder.build_batch([self.symbol])
+        self.assertEqual([day.status for day in result.results], ["skipped", "ok", "ok"])
+        self.assertTrue(result.results[1].used_next_day_spillover)
+        self.assertEqual(self.builder.build_batch([self.symbol]).skipped_days, 3)
+
+    def test_legacy_child_of_replaced_parent_is_not_reused(self) -> None:
+        self.assertEqual(self.build(self.following).built_days, 1)
+        child = audit_path(*self.paths[:3], self.following)
+        self.make_legacy(child)
+        self.assertEqual(self.build(self.following).skipped_days, 1)
+        self.write_snapshot("5.0")
+        self.assertEqual(self.build(overwrite=True).built_days, 1)
+        # Make the write order unambiguous even on a coarse filesystem.
+        os.utime(child, (1, 1))
+        self.assertEqual(self.build(self.following).built_days, 1)
+
+    def test_same_size_replacement_and_inflight_guards(self) -> None:
+        os.utime(self.book, (1, 1))
+        self.assertEqual(self.action(), "build")
+        part = next(self.cfg.input_dir.rglob("date=2025-07-01/hour=00")).joinpath("BTCUSDT.parquet.part")
+        part.write_bytes(b"partial")
+        self.assertEqual(self.action(), "defer_inflight")
+        self.assertEqual(self.build().deferred[0].action, "defer_inflight")
+        part.unlink()
+        self.assertTrue(self.build(min_free_gib=1e12).stopped_low_disk)
+        self.assertEqual(self.build().built_days, 1)
+
+    def test_short_delivery_is_never_committed(self) -> None:
+        def truncate(src, dest):
+            dest.write_bytes(src.read_bytes()[:32])
+            src.unlink()
+
+        with patch.object(builder_module, "_atomic_deliver_file", side_effect=truncate):
+            with self.assertLogs(builder_module.logger, level="ERROR"):
+                self.assertEqual(self.build(overwrite=True).failed_days, 1)
+        self.assertFalse(self.audit.exists())
+        self.assertEqual(self.build().built_days, 1)
+
+    def test_partial_checkpoint_write_never_gets_a_success_audit(self) -> None:
+        def truncate(state, dest):
+            dest.write_bytes(b"partial")
+
+        with patch.object(builder_module, "save_checkpoint", side_effect=truncate):
+            with self.assertLogs(builder_module.logger, level="ERROR"):
+                self.assertEqual(self.build(overwrite=True).failed_days, 1)
+        self.assertFalse(self.audit.exists())
+        self.assertEqual(self.build().built_days, 1)
+
+    def test_read_error_stops_only_affected_symbol_without_overwriting(self) -> None:
+        other = "ETHUSDT"
+        t, _ = utc_day_bounds_ms(self.day)
+        rows = _snap_rows(10, t + 50, [("100", "1")], [("101", "1")])
+        for row in rows:
+            row["symbol"] = other
+        _write_raw_hour(self.cfg.input_dir, self.cfg.exchange, other, self.day, 0, rows)
+        original = self.audit.read_bytes()
+        read = Path.read_text
+
+        def flaky(path, *args, **kwargs):
+            if path == self.audit:
+                raise OSError("Drive unavailable")
+            return read(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", flaky):
+            result = self.builder.build_batch([self.symbol, other], dates=[self.day])
+        self.assertEqual([r.status for r in result.results], ["failed", "ok"])
+        self.assertIn("Drive unavailable", result.results[0].error)
+        self.assertEqual(self.audit.read_bytes(), original)
+
+    def test_invalid_output_without_raw_input_is_not_a_successful_empty_day(self) -> None:
+        self.book.write_bytes(b"broken")
+        raw = next(self.cfg.input_dir.rglob("date=2025-07-01/hour=00/BTCUSDT.parquet"))
+        raw.unlink()
+        self.assertEqual(self.action(), "invalid_output")
+        self.assertEqual(self.build().failed_days, 1)
+        raw.with_suffix(".parquet.part").touch()
+        self.assertEqual(self.action(), "defer_inflight")
 
 
 if __name__ == "__main__":
