@@ -88,6 +88,37 @@ def _lookahead_arrived(cfg: OrderbookBuildConfig, symbol: str, day: str) -> bool
     return path.is_file()
 
 
+def repair_input_error(
+    cfg: OrderbookBuildConfig,
+    symbol: str,
+    day: str,
+    hours: set[int],
+    has_lookahead: bool,
+) -> str | None:
+    """Prevent automatic repair from replacing a day with less input than before."""
+    marker = audit_path(cfg.output_dir, cfg.exchange, symbol, day)
+    try:
+        prior = _parse_audit(json.loads(marker.read_text(encoding="utf-8")))
+    except (FileNotFoundError, ValueError):
+        return None  # No reliable record of earlier inputs.
+    if prior.status != "ok" or (prior.exchange, prior.symbol, prior.date) != (
+        cfg.exchange,
+        symbol,
+        day,
+    ):
+        return None
+    if prior.used_next_day_spillover and not has_lookahead:
+        return "Cannot repair without the previously used next-day hour 00"
+    if len(hours) < prior.input_hours_found:
+        return f"Cannot repair from {len(hours)} hours, previously used {prior.input_hours_found}"
+    missing = prior.missing_hours
+    if isinstance(missing, list) and all(type(h) is int and 0 <= h < 24 for h in missing):
+        used = set(range(24)).difference(missing)
+        if len(used) == prior.input_hours_found and not used.issubset(hours):
+            return f"Cannot repair without previously used hours {sorted(used - hours)}"
+    return None
+
+
 def completed_day(
     cfg: OrderbookBuildConfig,
     symbol: str,

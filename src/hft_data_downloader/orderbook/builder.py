@@ -34,7 +34,7 @@ from .config import (
 from .engine_cpp import OrderbookEngine, create_engine
 from .engine_py import GridBatchResult
 from .reader import RawOrderbookChunk, read_hourly_orderbook_chunk, read_spillover_chunk
-from .resume import completed_day, replay_config
+from .resume import completed_day, repair_input_error, replay_config
 from .state import (
     DayAuditStats,
     EngineChunkMetrics,
@@ -129,7 +129,7 @@ def find_hourly_orderbook_files(
     )
     try:
         day_entries = list(os.scandir(ob_day_dir))
-    except OSError:
+    except FileNotFoundError:
         return {}, False
 
     enc_sym = encode_symbol(symbol)
@@ -147,16 +147,14 @@ def find_hourly_orderbook_files(
             continue
         if not (0 <= hour <= 23) or not entry.is_dir():
             continue
-        try:
-            with os.scandir(entry.path) as h_it:
-                for child in h_it:
-                    cname = child.name
-                    if cname == target_name:
-                        hour_map[hour] = Path(child.path)
-                    elif cname.endswith(".part") and cname.startswith(enc_sym):
-                        has_parts = True
-        except OSError:
-            continue
+        # A failed listing of a discovered hour must not look like a genuine gap.
+        with os.scandir(entry.path) as h_it:
+            for child in h_it:
+                cname = child.name
+                if cname == target_name:
+                    hour_map[hour] = Path(child.path)
+                elif cname.endswith(".part") and cname.startswith(enc_sym):
+                    has_parts = True
 
     return hour_map, has_parts
 
@@ -188,7 +186,7 @@ def find_next_day_h00(
                     found = Path(child.path)
                 elif cname.endswith(".part") and cname.startswith(enc_sym):
                     has_parts = True
-    except OSError:
+    except FileNotFoundError:
         return None, False
     return found, has_parts
 
@@ -412,6 +410,23 @@ class OrderbookBuilder:
         previous: Optional[DayAuditStats] = None,
     ) -> tuple[DayPlanEntry, dict[int, Path], Optional[Path], bool]:
         """Inspect readiness for a single day, avoiding input scans for already-built days."""
+
+        def invalid_output(reason: str) -> tuple[DayPlanEntry, dict[int, Path], None, bool]:
+            return (
+                DayPlanEntry(
+                    symbol=symbol,
+                    date=date_str,
+                    action="invalid_output",
+                    input_hours=0,
+                    has_next_day_h00=False,
+                    has_prev_checkpoint=False,
+                    error=reason,
+                ),
+                {},
+                None,
+                True,
+            )
+
         invalid_reason = None
         if not self.config.overwrite and not blocked_tail:
             try:
@@ -421,13 +436,7 @@ class OrderbookBuilder:
                 logger.warning("Rechecking inputs for %s %s: %s", symbol, date_str, exc)
             except OSError as exc:
                 # A transient storage error is not evidence that rebuilding is safe.
-                return (
-                    DayPlanEntry(
-                        symbol=symbol, date=date_str, action="invalid_output", input_hours=0,
-                        has_next_day_h00=False, has_prev_checkpoint=False, error=str(exc),
-                    ),
-                    {}, None, True,
-                )
+                return invalid_output(str(exc))
             else:
                 if completed is not None:
                     audit, _ = completed
@@ -465,12 +474,15 @@ class OrderbookBuilder:
                 True,
             )
 
-        hour_map, has_parts = find_hourly_orderbook_files(
-            self.config.input_dir, self.config.exchange, symbol, date_str
-        )
-        next_h00, next_parts = find_next_day_h00(
-            self.config.input_dir, self.config.exchange, symbol, date_str
-        )
+        try:
+            hour_map, has_parts = find_hourly_orderbook_files(
+                self.config.input_dir, self.config.exchange, symbol, date_str
+            )
+            next_h00, next_parts = find_next_day_h00(
+                self.config.input_dir, self.config.exchange, symbol, date_str
+            )
+        except OSError as exc:
+            return invalid_output(f"Cannot inspect raw input: {exc}")
 
         if has_parts or next_parts:
             return (
@@ -488,19 +500,20 @@ class OrderbookBuilder:
             )
 
         if not hour_map:
+            if invalid_reason is not None:
+                return invalid_output(f"{invalid_reason}, no raw hours to rebuild")
             return (
                 DayPlanEntry(
                     symbol=symbol,
                     date=date_str,
-                    action="invalid_output" if invalid_reason else "empty",
+                    action="empty",
                     input_hours=0,
                     has_next_day_h00=next_h00 is not None,
                     has_prev_checkpoint=prev_ckpt.is_file(),
-                    error=f"{invalid_reason}, no raw hours to rebuild" if invalid_reason else None,
                 ),
                 hour_map,
                 next_h00,
-                bool(invalid_reason),
+                False,
             )
 
         if next_h00 is None and not self.config.allow_trailing_day:
@@ -517,6 +530,16 @@ class OrderbookBuilder:
                 None,
                 True,
             )
+
+        if invalid_reason is not None and (len(hour_map) < 24 or next_h00 is None):
+            try:
+                error = repair_input_error(
+                    self.config, symbol, date_str, set(hour_map), next_h00 is not None
+                )
+            except OSError as exc:
+                return invalid_output(str(exc))
+            if error:
+                return invalid_output(error)
 
         return (
             DayPlanEntry(
@@ -627,7 +650,7 @@ class OrderbookBuilder:
                                 pool.submit(read_hourly_orderbook_chunk, hp, price_scale=cfg.price_scale)
                             )
                             submit_idx += 1
-                        elif spill_future is None and next_h00 is not None and next_h00.is_file():
+                        elif spill_future is None and next_h00 is not None:
                             spill_future = pool.submit(
                                 read_spillover_chunk,
                                 next_h00,
@@ -672,7 +695,7 @@ class OrderbookBuilder:
                     writer.append_batch(res)
 
                 # Lookahead into (D+1)/hour=00 for final ~200ms of day D event_time spillover
-                if next_h00 is not None and next_h00.is_file():
+                if next_h00 is not None:
                     spill_chunk = read_spillover_chunk(
                         next_h00,
                         day_end_ms,

@@ -883,6 +883,86 @@ class TestResumeIntegrity(unittest.TestCase):
         raw.with_suffix(".parquet.part").touch()
         self.assertEqual(self.action(), "defer_inflight")
 
+    def add_second_hour(self) -> Path:
+        start, _ = utc_day_bounds_ms(self.day)
+        hour = _write_raw_hour(
+            self.cfg.input_dir,
+            self.cfg.exchange,
+            self.symbol,
+            self.day,
+            1,
+            _upd_rows(11, 11, 10, start + 3_600_050, [("bid", "100", "5")]),
+        )
+        self.assertEqual(self.build(overwrite=True).results[0].input_hours_found, 2)
+        return hour
+
+    def test_scan_error_during_repair_preserves_existing_output(self) -> None:
+        self.add_second_hour()
+        self.ckpt.write_bytes(b"broken")
+        original = self.book.read_bytes(), self.audit.read_bytes()
+        scan = os.scandir
+        for suffix in (
+            f"date={self.day}",
+            f"date={self.day}/hour=01",
+            f"date={self.following}/hour=00",
+        ):
+
+            def flaky(path):
+                if str(path).endswith(suffix):
+                    raise OSError("Drive unavailable")
+                return scan(path)
+
+            with self.subTest(suffix=suffix), patch.object(os, "scandir", flaky):
+                self.assertEqual(self.action(), "invalid_output")
+                result = self.build()
+                self.assertEqual(result.failed_days, 1)
+                self.assertIn("Drive unavailable", result.results[0].error)
+                self.assertEqual((self.book.read_bytes(), self.audit.read_bytes()), original)
+        self.assertEqual(self.build().built_days, 1)
+        self.assertEqual(self.action(), "skip_existing")
+
+    def test_repair_cannot_silently_drop_an_hour_used_before(self) -> None:
+        hour = self.add_second_hour()
+        self.ckpt.write_bytes(b"broken")
+        original = self.book.read_bytes(), self.audit.read_bytes()
+        hour.parent.rename(hour.parent.with_name("hour=02"))
+        # Same number of hours but a different hour is missing.
+        self.assertEqual(self.action(), "invalid_output")
+        (hour.parent.with_name("hour=02") / hour.name).unlink()
+        self.assertEqual(self.action(), "invalid_output")
+        self.assertEqual(self.build().failed_days, 1)
+        self.assertEqual((self.book.read_bytes(), self.audit.read_bytes()), original)
+        # Explicit overwrite still permits deliberate replay of sparse input.
+        self.assertEqual(self.build(overwrite=True).built_days, 1)
+        self.assertEqual(self.action(), "skip_existing")
+
+    def test_repair_preserves_previously_used_lookahead_even_in_trailing_mode(self) -> None:
+        original = self.book.read_bytes(), self.audit.read_bytes()
+        self.ckpt.write_bytes(b"broken")
+        raw = next(self.cfg.input_dir.rglob(f"date={self.following}/hour=00/BTCUSDT.parquet"))
+        raw.rename(raw.with_suffix(".saved"))
+        self.assertEqual(self.build().failed_days, 1)
+        self.assertEqual((self.book.read_bytes(), self.audit.read_bytes()), original)
+        raw.with_suffix(".saved").rename(raw)
+        self.assertEqual(self.build().built_days, 1)
+        self.assertEqual(self.action(), "skip_existing")
+
+    def test_lost_lookahead_after_planning_never_publishes_a_day(self) -> None:
+        self.add_second_hour()
+        original = self.audit.read_bytes()
+        missing = self.cfg.input_dir / "vanished.parquet"
+        for workers in (1, 2):
+            with (
+                self.subTest(workers=workers),
+                patch.object(builder_module, "find_next_day_h00", return_value=(missing, False)),
+            ):
+                with self.assertLogs(builder_module.logger, level="ERROR"):
+                    result = self.build(
+                        overwrite=True, allow_trailing_day=False, prefetch_workers=workers
+                    )
+                self.assertEqual(result.failed_days, 1)
+                self.assertEqual(self.audit.read_bytes(), original)
+
 
 if __name__ == "__main__":
     unittest.main()
